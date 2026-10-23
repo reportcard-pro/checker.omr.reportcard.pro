@@ -265,6 +265,7 @@ class ImageInstanceOps:
             else:
                 global_std_thresh, _, _ = self.get_global_threshold(all_q_std_vals)
                 global_thr, _, _ = self.get_global_threshold(all_q_vals, looseness=4)
+                global_thr = self.get_pale_mark_threshold(all_q_vals, global_thr)
 
                 logger.info(
                     f"Thresholding: \tglobal_thr: {round(global_thr, 2)} \tglobal_std_THR: {round(global_std_thresh, 2)}\t{'(Looks like a Xeroxed OMR)' if (global_thr == 255) else ''}"
@@ -895,6 +896,31 @@ class ImageInstanceOps:
             darkest >= FAINT_UNREAD_MIN_DEPTH
             and darkest - next_darkest >= FAINT_UNREAD_MIN_STANDOUT
         )
+
+    def get_pale_mark_threshold(self, q_vals, dark_thr, looseness=4):
+        params = self.tuning_config.threshold_params
+        q_vals = sorted(q_vals)
+        ls = (looseness + 1) // 2
+        max_jump = params.MIN_JUMP + params.CONFIDENT_SURPLUS
+        pale_thr = None
+        for i in range(ls, len(q_vals) - ls):
+            low, high = q_vals[i - ls], q_vals[i + ls]
+            if low <= dark_thr:
+                continue
+            if high - low > max_jump:
+                max_jump = high - low
+                pale_thr = low + max_jump / 2
+        if pale_thr is None:
+            return dark_thr
+
+        pale_count = sum(dark_thr < v < pale_thr for v in q_vals)
+        if pale_count > constants.MAX_PALE_MARK_SHARE * len(q_vals):
+            return dark_thr
+
+        logger.info(
+            f"Pale marks: raising global_thr from {round(dark_thr, 2)} to {round(pale_thr, 2)} ({pale_count} bubbles between)"
+        )
+        return pale_thr
 
     def get_local_threshold(
         self, q_vals, global_thr, no_outliers, plot_title=None, plot_show=True
