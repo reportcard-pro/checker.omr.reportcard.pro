@@ -19,17 +19,19 @@ def ops():
     return ImageInstanceOps(CONFIG_DEFAULTS)
 
 
-def read_block(ops, strips):
-    paper_levels = ops.get_paper_levels(strips, [(0, len(strips))])
-    readings = []
+def read_block(ops, strips, bubble_threshold=1.0):
+    ranges = [(0, len(strips))]
+    paper_levels = ops.get_paper_levels(strips, ranges)
+    marks = []
     for strip, paper_level in zip(strips, paper_levels):
-        readable_vals, fallback_thr, is_faint = ops.read_strip_against_paper(
+        readable_vals, fallback_thr = ops.read_strip_against_paper(
             strip, paper_level, PAGE_THRESHOLD
         )
         no_outliers = max(strip) - min(strip) < 30
         threshold = ops.get_local_threshold(readable_vals, fallback_thr, no_outliers)
-        readings.append(([value < threshold for value in strip], is_faint))
-    return readings
+        marks.append([value < threshold * bubble_threshold for value in strip])
+    faint_strips = set(ops.get_faint_strips(list(zip(strips, marks)), ranges))
+    return [(strip_marks, strip_no in faint_strips) for strip_no, strip_marks in enumerate(marks)]
 
 
 def test_blank_rows_on_paper_darkening_down_the_page_read_blank(ops):
@@ -86,14 +88,69 @@ def test_white_paper_keeps_dark_marks(ops):
 def test_faint_mark_is_flagged(ops):
     faint_row = [229.2, 225.2, 203.0, 225.0]
     strips = [BLANK_ROW] * 5 + [faint_row] + [BLANK_ROW] * 5
+    marks, is_faint = read_block(ops, strips)[5]
+    assert not any(marks)
+    assert is_faint
+
+
+def test_light_fill_darker_than_the_old_band_is_flagged(ops):
+    light_fill_row = [214.9, 183.8, 213.4, 212.4]
+    blank_row = [216.0, 220.5, 218.1, 219.6]
+    strips = [blank_row] * 5 + [light_fill_row] + [blank_row] * 5
     _, is_faint = read_block(ops, strips)[5]
     assert is_faint
 
 
-def test_long_digit_columns_are_not_flagged(ops):
-    column = [230.0] * 5 + [205.0] * 5
-    readable_vals, fallback_thr, is_faint = ops.read_strip_against_paper(column, 230.0, PAGE_THRESHOLD)
+def test_printed_digit_that_darkens_one_option_on_every_row_is_not_flagged(ops):
+    printed_digit_rows = [
+        [220.6, 204.7, 207.7, 192.4],
+        [221.8, 205.4, 203.7, 192.4],
+        [217.6, 204.5, 207.4, 189.1],
+        [219.0, 206.4, 203.8, 195.8],
+    ]
+    for _, is_faint in read_block(ops, printed_digit_rows * 3):
+        assert not is_faint
+
+
+def test_erased_answer_beside_a_clear_answer_is_not_flagged(ops):
+    erased_and_answered_row = [216.8, 193.1, 214.9, 55.7]
+    blank_row = [224.0, 222.1, 223.5, 224.6]
+    strips = [blank_row] * 5 + [erased_and_answered_row] + [blank_row] * 5
+    marks, is_faint = read_block(ops, strips)[5]
+    assert marks == [False, False, False, True]
     assert not is_faint
+
+
+def test_evenly_grey_row_is_not_flagged(ops):
+    grey_row = [207.3, 207.4, 205.9, 206.7]
+    blank_row = [228.0, 227.5, 228.4, 227.9]
+    strips = [blank_row] * 5 + [grey_row] + [blank_row] * 5
+    _, is_faint = read_block(ops, strips)[5]
+    assert not is_faint
+
+
+def test_answer_read_from_a_faint_mark_is_flagged(ops):
+    faint_answer_row = [230.9, 200.2, 230.7, 226.6]
+    blank_row = [231.0, 230.4, 230.8, 229.9]
+    strips = [blank_row] * 5 + [faint_answer_row] + [blank_row] * 5
+    marks, is_faint = read_block(ops, strips)[5]
+    assert marks == [False, True, False, False]
+    assert is_faint
+
+
+def test_filled_bubble_dropped_by_a_strict_bubble_threshold_is_flagged(ops):
+    filled_row = [221.9, 150.8, 220.3, 221.8]
+    blank_row = [222.5, 220.1, 221.5, 219.5]
+    strips = [blank_row] * 5 + [filled_row] + [blank_row] * 5
+    marks, is_faint = read_block(ops, strips, bubble_threshold=0.6)[5]
+    assert not any(marks)
+    assert is_faint
+
+
+def test_strips_longer_than_five_bubbles_are_never_flagged(ops):
+    column = [230.0] * 5 + [205.0] * 5
+    strips = [column] * 3
+    assert ops.get_faint_strips([(strip, [False] * len(strip)) for strip in strips], [(0, 3)]) == []
 
 
 def test_short_strips_have_no_paper_level_and_keep_the_page_threshold(ops):

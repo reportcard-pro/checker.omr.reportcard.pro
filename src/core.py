@@ -17,9 +17,13 @@ ROUGH_PAPER_LEVEL_PERCENTILE = 90
 MARK_DEPTH_BELOW_ROUGH_PAPER = 50
 SATURATED_INTENSITY = 254.5
 BRIGHT_BUBBLE_MARGIN = 15
-FAINT_MARK_MIN_DEPTH = 24
-FAINT_MARK_MAX_DEPTH = 35
+MARK_MIN_DEPTH_BELOW_PAPER = 35
+FAINT_BASELINE_WINDOW_STRIPS = 5
+FAINT_MARK_MIN_STRIP_BUBBLES = 3
 FAINT_MARK_MAX_STRIP_BUBBLES = 5
+FAINT_UNREAD_MIN_DEPTH = 18
+FAINT_UNREAD_MIN_STANDOUT = 10
+FAINT_READ_MAX_DEPTH = 40
 
 
 class ImageInstanceOps:
@@ -277,7 +281,7 @@ class ImageInstanceOps:
             #     appendSaveImg(2,hist)
 
             paper_levels = self.get_paper_levels(all_q_strip_arrs, block_strip_ranges)
-            faint_field_labels = set()
+            strip_reads = []
 
             per_omr_threshold_avg, total_q_strip_no, total_q_box_no = 0, 0, 0
             for block_idx, field_block in enumerate(template.field_blocks):
@@ -314,13 +318,11 @@ class ImageInstanceOps:
                     )
                     # print(total_q_strip_no, field_block_bubbles[0].field_label,
                     #   all_q_std_vals[total_q_strip_no], "no_outliers:", no_outliers)
-                    readable_vals, fallback_thr, is_faint = self.read_strip_against_paper(
+                    readable_vals, fallback_thr = self.read_strip_against_paper(
                         all_q_strip_arrs[total_q_strip_no],
                         paper_levels[total_q_strip_no],
                         effective_thr,
                     )
-                    if is_faint:
-                        faint_field_labels.add(field_block_bubbles[0].field_label)
                     per_q_strip_threshold = self.get_local_threshold(
                         readable_vals,
                         fallback_thr,
@@ -344,6 +346,7 @@ class ImageInstanceOps:
 
                     # TODO: get rid of total_q_box_no
                     detected_bubbles = []
+                    bubble_marks = []
                     for bubble in field_block_bubbles:
                         x1, y1 = (bubble.x + field_block.shift, bubble.y)
                         rect = [y1, y1 + box_h, x1, x1 + box_w]
@@ -354,6 +357,7 @@ class ImageInstanceOps:
                             per_q_strip_threshold * field_block.bubble_threshold
                         )
                         bubble_is_marked = effective_threshold > bubble_mean_intensity
+                        bubble_marks.append(bubble_is_marked)
                         total_q_box_no += 1
                         if bubble_is_marked:
                             detected_bubbles.append(bubble)
@@ -553,9 +557,21 @@ class ImageInstanceOps:
                                 all_q_strip_arrs[total_q_strip_no]
                             )
 
+                    strip_reads.append(
+                        (
+                            all_q_strip_arrs[total_q_strip_no],
+                            bubble_marks,
+                            field_block_bubbles[0].field_label,
+                        )
+                    )
                     block_q_strip_no += 1
                     total_q_strip_no += 1
                 # /for field_block
+
+            faint_field_labels = {
+                strip_reads[strip_no][2]
+                for strip_no in self.get_faint_strips(strip_reads, block_strip_ranges)
+            }
 
             per_omr_threshold_avg /= total_q_strip_no
             per_omr_threshold_avg = round(per_omr_threshold_avg, 2)
@@ -817,8 +833,8 @@ class ImageInstanceOps:
 
     def read_strip_against_paper(self, strip_vals, paper_level, page_thr):
         if paper_level is None or paper_level < page_thr - MARK_DEPTH_BELOW_ROUGH_PAPER:
-            return strip_vals, page_thr, False
-        fallback_thr = min(page_thr, paper_level - FAINT_MARK_MAX_DEPTH)
+            return strip_vals, page_thr
+        fallback_thr = min(page_thr, paper_level - MARK_MIN_DEPTH_BELOW_PAPER)
         not_bright_vals = [
             value
             for value in strip_vals
@@ -829,11 +845,56 @@ class ImageInstanceOps:
             if 3 * len(not_bright_vals) >= 2 * len(strip_vals)
             else strip_vals
         )
-        is_faint = len(strip_vals) <= FAINT_MARK_MAX_STRIP_BUBBLES and any(
-            FAINT_MARK_MIN_DEPTH <= paper_level - value < FAINT_MARK_MAX_DEPTH
-            for value in strip_vals
+        return readable_vals, fallback_thr
+
+    def get_faint_strips(self, strip_reads, block_strip_ranges):
+        faint_strips = []
+        for block_start, block_end in block_strip_ranges:
+            for strip_no in range(block_start, block_end):
+                vals, marks = strip_reads[strip_no][:2]
+                if not (
+                    FAINT_MARK_MIN_STRIP_BUBBLES
+                    <= len(vals)
+                    <= FAINT_MARK_MAX_STRIP_BUBBLES
+                ):
+                    continue
+                nearby_reads = [
+                    strip_reads[nearby_no][:2]
+                    for nearby_no in range(
+                        max(block_start, strip_no - FAINT_BASELINE_WINDOW_STRIPS),
+                        min(block_end, strip_no + FAINT_BASELINE_WINDOW_STRIPS + 1),
+                    )
+                    if len(strip_reads[nearby_no][0]) == len(vals)
+                ]
+                depths = self.get_depths_below_option_baselines(vals, nearby_reads)
+                if depths is not None and self.is_faint_strip(depths, marks):
+                    faint_strips.append(strip_no)
+        return faint_strips
+
+    @staticmethod
+    def get_depths_below_option_baselines(vals, nearby_reads):
+        depths = []
+        for option, value in enumerate(vals):
+            unmarked = [
+                nearby_vals[option]
+                for nearby_vals, nearby_marks in nearby_reads
+                if not nearby_marks[option]
+            ]
+            if not unmarked:
+                return None
+            depths.append(float(np.median(unmarked)) - value)
+        return depths
+
+    @staticmethod
+    def is_faint_strip(depths, marks):
+        marked_depths = [depth for depth, marked in zip(depths, marks) if marked]
+        if marked_depths:
+            return min(marked_depths) < FAINT_READ_MAX_DEPTH
+        darkest, next_darkest = sorted(depths, reverse=True)[:2]
+        return (
+            darkest >= FAINT_UNREAD_MIN_DEPTH
+            and darkest - next_darkest >= FAINT_UNREAD_MIN_STANDOUT
         )
-        return readable_vals, fallback_thr, is_faint
 
     def get_local_threshold(
         self, q_vals, global_thr, no_outliers, plot_title=None, plot_show=True
