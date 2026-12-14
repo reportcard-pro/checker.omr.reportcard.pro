@@ -24,6 +24,7 @@ FAINT_MARK_MAX_STRIP_BUBBLES = 5
 FAINT_UNREAD_MIN_DEPTH = 18
 FAINT_UNREAD_MIN_STANDOUT = 10
 FAINT_READ_MAX_DEPTH = 40
+MARK_MIN_DEPTH_BELOW_OPTION_BASELINE = 24
 
 
 class ImageInstanceOps:
@@ -282,28 +283,14 @@ class ImageInstanceOps:
             #     appendSaveImg(2,hist)
 
             paper_levels = self.get_paper_levels(all_q_strip_arrs, block_strip_ranges)
-            strip_reads = []
 
-            per_omr_threshold_avg, total_q_strip_no, total_q_box_no = 0, 0, 0
+            strip_thresholds, first_pass_reads = [], []
+            total_q_strip_no = 0
             for block_idx, field_block in enumerate(template.field_blocks):
                 if template.per_block_threshold:
                     block_std_thresh, block_thr = block_thresholds[block_idx]
                 block_q_strip_no = 1
-                box_w, box_h = field_block.bubble_dimensions
-                shift = field_block.shift
-                s, d = field_block.origin, field_block.dimensions
                 key = field_block.name[:3]
-
-                # Draw field block boxes in final output
-                if template.draw_field_block_boxes:
-                    cv2.rectangle(
-                        final_marked,
-                        (s[0] + shift, s[1]),
-                        (s[0] + shift + d[0], s[1] + d[1]),
-                        constants.CLR_BLACK,
-                        2,
-                    )
-
                 for field_block_bubbles in field_block.traverse_bubbles:
                     # All Black or All White case
                     effective_std_thresh = (
@@ -333,7 +320,46 @@ class ImageInstanceOps:
                     )
                     # print(field_block_bubbles[0].field_label,key,block_q_strip_no, "THR: ",
                     #   round(per_q_strip_threshold,2))
-                    per_omr_threshold_avg += per_q_strip_threshold
+                    strip_thresholds.append(per_q_strip_threshold)
+                    effective_threshold = (
+                        per_q_strip_threshold * field_block.bubble_threshold
+                    )
+                    strip_vals = all_q_strip_arrs[total_q_strip_no]
+                    first_pass_reads.append(
+                        (
+                            strip_vals,
+                            [effective_threshold > value for value in strip_vals],
+                        )
+                    )
+                    block_q_strip_no += 1
+                    total_q_strip_no += 1
+
+            strip_marks = self.drop_marks_near_option_baselines(
+                first_pass_reads, block_strip_ranges
+            )
+            strip_reads = []
+
+            per_omr_threshold_avg, total_q_strip_no, total_q_box_no = 0, 0, 0
+            for block_idx, field_block in enumerate(template.field_blocks):
+                block_q_strip_no = 1
+                box_w, box_h = field_block.bubble_dimensions
+                shift = field_block.shift
+                s, d = field_block.origin, field_block.dimensions
+                key = field_block.name[:3]
+
+                # Draw field block boxes in final output
+                if template.draw_field_block_boxes:
+                    cv2.rectangle(
+                        final_marked,
+                        (s[0] + shift, s[1]),
+                        (s[0] + shift + d[0], s[1] + d[1]),
+                        constants.CLR_BLACK,
+                        2,
+                    )
+
+                for field_block_bubbles in field_block.traverse_bubbles:
+                    per_omr_threshold_avg += strip_thresholds[total_q_strip_no]
+                    bubble_marks = strip_marks[total_q_strip_no]
 
                     # Note: Little debugging visualization - view the particular Qstrip
                     # if(
@@ -347,18 +373,9 @@ class ImageInstanceOps:
 
                     # TODO: get rid of total_q_box_no
                     detected_bubbles = []
-                    bubble_marks = []
-                    for bubble in field_block_bubbles:
-                        x1, y1 = (bubble.x + field_block.shift, bubble.y)
-                        rect = [y1, y1 + box_h, x1, x1 + box_w]
-                        bubble_mean_intensity = cv2.mean(
-                            img[rect[0] : rect[1], rect[2] : rect[3]]
-                        )[0]
-                        effective_threshold = (
-                            per_q_strip_threshold * field_block.bubble_threshold
-                        )
-                        bubble_is_marked = effective_threshold > bubble_mean_intensity
-                        bubble_marks.append(bubble_is_marked)
+                    for bubble, bubble_is_marked in zip(
+                        field_block_bubbles, bubble_marks
+                    ):
                         total_q_box_no += 1
                         if bubble_is_marked:
                             detected_bubbles.append(bubble)
@@ -849,10 +866,29 @@ class ImageInstanceOps:
         return readable_vals, fallback_thr
 
     def get_faint_strips(self, strip_reads, block_strip_ranges):
-        faint_strips = []
+        return [
+            strip_no
+            for strip_no, depths in self.get_option_baseline_depths(
+                strip_reads, block_strip_ranges
+            )
+            if self.is_faint_strip(depths, strip_reads[strip_no][1])
+        ]
+
+    def drop_marks_near_option_baselines(self, strip_reads, block_strip_ranges):
+        strip_marks = [list(marks) for _, marks in strip_reads]
+        for strip_no, depths in self.get_option_baseline_depths(
+            strip_reads, block_strip_ranges
+        ):
+            strip_marks[strip_no] = [
+                marked and depth >= MARK_MIN_DEPTH_BELOW_OPTION_BASELINE
+                for marked, depth in zip(strip_marks[strip_no], depths)
+            ]
+        return strip_marks
+
+    def get_option_baseline_depths(self, strip_reads, block_strip_ranges):
         for block_start, block_end in block_strip_ranges:
             for strip_no in range(block_start, block_end):
-                vals, marks = strip_reads[strip_no][:2]
+                vals = strip_reads[strip_no][0]
                 if not (
                     FAINT_MARK_MIN_STRIP_BUBBLES
                     <= len(vals)
@@ -868,9 +904,8 @@ class ImageInstanceOps:
                     if len(strip_reads[nearby_no][0]) == len(vals)
                 ]
                 depths = self.get_depths_below_option_baselines(vals, nearby_reads)
-                if depths is not None and self.is_faint_strip(depths, marks):
-                    faint_strips.append(strip_no)
-        return faint_strips
+                if depths is not None:
+                    yield strip_no, depths
 
     @staticmethod
     def get_depths_below_option_baselines(vals, nearby_reads):
