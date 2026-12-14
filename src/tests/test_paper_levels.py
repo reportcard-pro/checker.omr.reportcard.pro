@@ -30,6 +30,7 @@ def read_block(ops, strips, bubble_threshold=1.0):
         no_outliers = max(strip) - min(strip) < 30
         threshold = ops.get_local_threshold(readable_vals, fallback_thr, no_outliers)
         marks.append([value < threshold * bubble_threshold for value in strip])
+    marks = ops.drop_marks_near_option_baselines(list(zip(strips, marks)), ranges)
     faint_strips = set(ops.get_faint_strips(list(zip(strips, marks)), ranges))
     return [(strip_marks, strip_no in faint_strips) for strip_no, strip_marks in enumerate(marks)]
 
@@ -190,3 +191,31 @@ def test_fully_marked_dark_rows_at_the_block_start_read_all_marked(ops, marked_r
     strips = [dark_row] * marked_rows + [BLANK_ROW] * (11 - marked_rows)
     for marks, _ in read_block(ops, strips)[:marked_rows]:
         assert all(marks)
+
+
+def test_blank_row_with_a_bright_first_bubble_does_not_read_the_printed_options(ops):
+    traced_rows = [
+        [216.6, 199.6, 206.7, 194.4],
+        [224.2, 191.5, 204.2, 182.6],
+        [225.4, 196.6, 203.9, 184.5],
+        [219.9, 192.8, 201.8, 180.9],
+        [218.2, 201.3, 81.8, 188.4],
+        [224.9, 197.0, 203.4, 186.2],
+        [227.2, 200.7, 199.1, 75.3],
+        [221.3, 193.7, 196.6, 180.2],
+        [218.0, 209.8, 206.8, 193.5],
+        [218.0, 206.8, 207.9, 197.0],
+        [226.5, 212.7, 205.2, 209.3],
+    ]
+    marks = [strip_marks for strip_marks, _ in read_block(ops, traced_rows)]
+    assert marks[1] == [False, False, False, False]
+    assert marks[4] == [False, False, True, False]
+    assert marks[6] == [False, False, False, True]
+
+
+def test_pale_answer_among_blank_rows_still_reads(ops):
+    pale_answer_row = [222.0, 190.0, 221.0, 220.0]
+    blank_row = [224.0, 222.1, 223.5, 224.6]
+    strips = [blank_row] * 5 + [pale_answer_row] + [blank_row] * 5
+    marks, _ = read_block(ops, strips)[5]
+    assert marks == [False, True, False, False]
